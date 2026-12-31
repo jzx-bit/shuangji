@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "action": { "type": "string", "enum": ["chat","projects","tasks","task","create","edit","complete","reopen","memos","memo","note","append"] },
+    "target": { "type": "string" },
+    "text": { "type": "string" },
+    "scope": { "type": "string", "enum": ["open","today","week","overdue","done","all"] },
+    "due": { "type": "string" },
+    "project": { "type": "string" },
+    "priority": { "type": "integer", "enum": [0,1,2,3,4] }
+  },
+  "required": ["action","target","text","scope","due","project","priority"]
+}

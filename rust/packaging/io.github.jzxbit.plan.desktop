@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=爽记
+Keywords=Shuangji;plan;任务;待办;日历;备忘录;
+Comment=Local tasks, calendar, Gantt chart and notes
+Comment[zh_CN]=本地任务、日历、甘特图和备忘录
+Exec=/usr/bin/plan
+Icon=io.github.jzxbit.plan
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.jzxbit.plan
+Categories=Office;ProjectManagement;

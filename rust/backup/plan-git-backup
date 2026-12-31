@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+fail() {
+    printf 'plan-git-backup: %s\n' "$1" >&2
+    exit 1
+}
+
+required_slug="${PLAN_BACKUP_SLUG:?Configure the private GitHub owner/repository in PLAN_BACKUP_SLUG}"
+[[ "$required_slug" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+$ ]] || fail 'Invalid GitHub repository name'
+repository="${XDG_DATA_HOME:-$HOME/.local/share}/plan-git-backup/repository"
+database="${PLAN_BACKUP_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/plan/plan.db}"
+binary="${PLAN_BACKUP_BINARY:-$HOME/.local/bin/plan}"
+remote="git@github.com:$required_slug.git"
+snapshots=(plan-backup.json plan.db plan.memos.db)
+
+[[ "$database" = /* && "$binary" = /* ]] || fail '爽记数据库和程序必须使用绝对路径'
+[[ -f "$database" ]] || fail '找不到爽记数据库'
+[[ -d "$repository/.git" ]] || fail 'The dedicated backup checkout is missing'
+cd -- "$repository"
+exec 9>.git/plan-backup.lock
+flock -n 9 || fail 'A backup is already running'
+
+ssh_options=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12
+             -o ServerAliveInterval=15 -o ServerAliveCountMax=2)
+case "${PLAN_BACKUP_SSH_PORT:-22}" in
+    22) ;;
+    443) ssh_options+=(-o HostName=ssh.github.com -o HostKeyAlias=github.com -p 443) ;;
+    *) fail 'PLAN_BACKUP_SSH_PORT must be 22 or 443' ;;
+esac
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="ssh ${ssh_options[*]}"
+email="$(git config --local --get user.email)" || fail 'Configure user.email in the backup repository'
+export GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="$email"
+
+[[ "$(git remote get-url --all origin)" == "$remote" && "$(git remote get-url --push --all origin)" == "$remote" ]] ||
+    fail 'The configured GitHub destination has changed'
+[[ "$(git symbolic-ref --short HEAD)" == main ]] || fail 'The backup checkout must be on main'
+if git rev-parse --verify --quiet HEAD >/dev/null; then
+    tracked="$(git ls-tree -r --name-only HEAD)"
+    [[ "$tracked" == plan-backup.json || "$tracked" == "$(printf '%s\n' "${snapshots[@]}")" ]] ||
+        fail 'Unexpected files in the backup checkout'
+fi
+other_staged="$(git diff --cached --name-only -- . ':(exclude)plan-backup.json' \
+    ':(exclude)plan.db' ':(exclude)plan.memos.db')"
+[[ -z "$other_staged" ]] || fail 'Unexpected staged files in the backup checkout'
+
+python3 - "$database" "$binary" "${snapshots[@]}" <<'PY'
+from contextlib import closing
+import filecmp
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+database, binary, json_name, tasks_name, memos_name = sys.argv[1:]
+database = Path(database)
+# Follow platform::sidecar on Linux. Same-stem profiles must never share a backup source.
+memo_source = (database.with_suffix(".memos.db") if database.suffix == ".db"
+               else database.with_name(database.name + ".plan-memos.sqlite3"))
+with TemporaryDirectory(prefix="plan-backup-", dir=".git") as directory:
+    staging = Path(directory).resolve()
+    tasks, memos = staging / tasks_name, staging / memos_name
+    for source, snapshot in ((database, tasks), (memo_source, memos)):
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as live:
+            live.execute("VACUUM INTO ?", (str(snapshot),))
+
+    # Export the JSON from the files that will be restored together.
+    summary = staging / json_name
+    with summary.open("wb") as output:
+        subprocess.run([binary, "--database", tasks, "--export-backup"], stdout=output, check=True)
+    for snapshot in (tasks, memos):
+        with closing(sqlite3.connect(snapshot)) as copy:
+            if copy.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise RuntimeError(f"Could not make {snapshot.name} a standalone database")
+            if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise RuntimeError(f"SQLite failed to verify {snapshot.name}")
+
+    backups = (summary, tasks, memos)
+    if set(staging.iterdir()) != set(backups):
+        raise RuntimeError("The snapshot directory contains unexpected files")
+    for snapshot in backups:
+        if not 0 < snapshot.stat().st_size < 100 * 1024 * 1024:
+            raise RuntimeError(f"{snapshot.name} is empty or exceeds GitHub's single-file limit")
+    for snapshot in backups:
+        target = Path(snapshot.name)
+        if target.is_symlink() or not target.exists() or not filecmp.cmp(snapshot, target, shallow=False):
+            snapshot.replace(target)
+PY
+
+git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null add -- "${snapshots[@]}"
+staged="$(git diff --cached --name-only -- "${snapshots[@]}")"
+if [[ -n "$staged" ]]; then
+    git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -c commit.gpgsign=false \
+        commit --quiet --only -m "备份爽记数据 $(TZ=Asia/Shanghai date +%F)" -- "${snapshots[@]}"
+fi
+commit="$(git rev-parse HEAD)"
+tree="$(git ls-tree -r --format='%(objectmode) %(objecttype) %(path)' "$commit")"
+[[ "$tree" == "$(printf '100644 blob %s\n' "${snapshots[@]}")" ]] ||
+    fail 'Unexpected files in the backup commit'
+if ! git log --root -m --format= --raw --full-history --no-renames "$commit" |
+    awk -F '\t' '
+        /^:/ {
+            split($1, header, " ")
+            if (header[2] != "100644" || $2 !~ /^(plan-backup\.json|plan\.db|plan\.memos\.db)$/) bad = 1
+        }
+        END { exit bad }
+    '
+then
+    fail 'Unexpected files in the backup checkout history'
+fi
+
+identity_status=0
+identity="$(timeout 20 ssh "${ssh_options[@]}" -T git@github.com 2>&1)" || identity_status=$?
+[[ "$identity_status" == 1 && "$identity" == "Hi ${required_slug%/*}! You've successfully authenticated,"* ]] ||
+    fail 'GitHub SSH authentication did not identify the repository owner'
+git ls-remote origin HEAD >/dev/null ||
+    fail 'Could not verify authenticated access to the backup repository'
+# The same repository must require authentication over HTTPS Git.
+status="$(curl -q --silent --show-error --max-time 15 --proto '=https' \
+    --header 'Cache-Control: no-cache' --output /dev/null --write-out '%{http_code}' \
+    "https://github.com/$required_slug.git/info/refs?service=git-upload-pack")" ||
+    fail 'Could not verify repository visibility'
+[[ "$status" == 401 ]] || fail 'The backup destination did not pass the private repository check'
+
+git -c core.hooksPath=/dev/null push --quiet --no-follow-tags origin "$commit:refs/heads/main"
+printf '私有仓库中的爽记备份已是最新。\n'

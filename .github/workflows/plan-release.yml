@@ -1,0 +1,165 @@
+name: 爽记 packages and Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plan-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.95.0"
+
+jobs:
+  ubuntu:
+    name: Ubuntu 24.04 amd64 DEB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and package
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo +"$RUST_VERSION" build --manifest-path rust/Cargo.toml --release --locked
+          bash rust/packaging/build-deb.sh rust/target/release/plan "$version" dist
+      - name: Test the installed package
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "./dist/plan_${version}_amd64.deb"
+          python3 rust/packaging/smoke.py /usr/bin/plan "$version"
+          test -f /usr/share/applications/io.github.jzxbit.plan.desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 setup EXE
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and package
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid release tag' }
+          $version = $Matches[1]
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" build --manifest-path rust/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path $makensis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $font = Join-Path $env:RUNNER_TEMP 'NotoSansCJKsc-Regular.otf'
+          $license = Join-Path $env:RUNNER_TEMP 'NotoSansCJK-OFL.txt'
+          $source = 'https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78'
+          curl.exe --fail --silent --show-error --location --retry 3 "$source/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf" -o $font
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          curl.exe --fail --silent --show-error --location --retry 3 "$source/LICENSE" -o $license
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $font).Hash -ine '2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b' -or
+              (Get-FileHash $license).Hash -ine '6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2') {
+            throw 'Noto CJK checksum mismatch'
+          }
+          $exe = (Resolve-Path 'rust/target/x86_64-pc-windows-msvc/release/plan.exe').Path
+          $gpl = (Resolve-Path LICENSE).Path
+          $headingLicense = (Resolve-Path 'rust/assets/heading-OFL.txt').Path
+          $out = Join-Path $pwd "dist/plan-$version-windows-x64-setup.exe"
+          & $makensis "/DPLAN_VERSION=$version" "/DPLAN_OUTPUT=$out" "/DPLAN_BINARY=$exe" "/DPLAN_LICENSE=$gpl" "/DPLAN_HEADING_LICENSE=$headingLicense" "/DPLAN_FONT=$font" "/DPLAN_FONT_LICENSE=$license" rust/packaging/plan.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test the installed package
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $setup = (Resolve-Path "dist/plan-$version-windows-x64-setup.exe").Path
+          $installer = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { exit $installer.ExitCode }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\plan'
+          if (-not (Test-Path "$root\fonts\NotoSansCJKsc-Regular.otf")) { throw 'CJK font not installed' }
+          $expectedLicense = (Get-FileHash 'rust/assets/heading-OFL.txt').Hash
+          if ((Get-FileHash "$root\heading-OFL.txt").Hash -ne $expectedLicense) {
+            throw 'Heading font license missing or changed'
+          }
+          python rust/packaging/smoke.py "$root\plan.exe" "$version"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $data = Join-Path $env:LOCALAPPDATA 'plan'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $marker = Join-Path $data 'release-smoke-marker.txt'
+          Set-Content $marker 'preserve user data'
+          $reinstall = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0) { exit $reinstall.ExitCode }
+          python rust/packaging/smoke.py "$root\plan.exe" "$version"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '爽记\爽记.lnk'
+          if (-not (Test-Path $shortcut)) { throw 'Missing 爽记 shortcut' }
+          $uninstaller = Start-Process "$root\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($uninstaller.ExitCode -ne 0) { exit $uninstaller.ExitCode }
+          $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\jzx-bit.plan'
+          for ($attempt = 0; $attempt -lt 20 -and (Test-Path $registry); $attempt++) {
+            Start-Sleep -Milliseconds 250
+          }
+          if ((Test-Path "$root\plan.exe") -or (Test-Path $registry) -or (Test-Path $shortcut)) {
+            throw 'The uninstaller left the program, registry entry, or shortcut'
+          }
+          if ((Get-Content $marker -Raw).Trim() -ne 'preserve user data') {
+            throw 'User data was not preserved'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan-windows
+          path: dist/*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [ubuntu, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish installers and checksums
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          deb="plan_${version}_amd64.deb"
+          exe="plan-${version}-windows-x64-setup.exe"
+          sha256sum "$deb" "$exe" > SHA256SUMS
+          cat > release-notes.md <<EOF
+          爽记 $version 桌面版
+
+          - Ubuntu 24.04 x86-64，双击 DEB 或运行：sudo apt install ./$deb
+          - Windows x64，运行 $exe 安装到当前用户。
+          - SHA256SUMS 提供两个安装包的校验值。
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "爽记 $version" \
+            --notes-file release-notes.md "$deb" "$exe" SHA256SUMS

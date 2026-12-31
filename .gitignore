@@ -1,0 +1,25 @@
+# Local builds, logs and installer output
+/target/
+/dist/
+*.log
+__pycache__/
+.DS_Store
+
+# User profiles, backups and local connection settings
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.sessions/
+*.mcp-backups/
+*.sock
+plan-backup*.json
+appearance.json
+shortcuts.json
+github.conf
+.env
+.env.*
+*.key
+*.pem

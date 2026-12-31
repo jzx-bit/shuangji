@@ -1,0 +1,13 @@
+[Unit]
+Description=备份爽记数据到私有 Git 仓库
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%h/.config/plan-git-backup/github.conf
+ExecStart=%h/.local/bin/plan-git-backup
+TimeoutStartSec=3min
+Restart=on-failure
+RestartSec=15min
+NoNewPrivileges=true
