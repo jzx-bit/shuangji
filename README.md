@@ -4,6 +4,7 @@
 <h1 align="center">爽记</h1>
 <p align="center">把任务、日历和备忘录放在一起，数据保存在自己的电脑上。</p>
 <p align="center">
+  <a href="https://github.com/jzx-bit/shuangji/releases/latest"><strong>下载 Windows / Ubuntu 版</strong></a> ·
   <a href="#从源码运行">从源码运行</a> ·
   <a href="rust/提醒与MCP.md">提醒与 MCP</a> ·
   <a href="rust/README.md">English guide</a> ·
@@ -11,6 +12,17 @@
 </p>
 
 ![爽记桌面版的今日任务、进度与日历](rust/assets/plan-cover.webp)
+
+## 安装桌面版
+
+在[最新发布页](https://github.com/jzx-bit/shuangji/releases/latest)的 **Assets** 中选择对应的安装包。
+
+| 系统 | 安装方式 |
+| --- | --- |
+| Windows x64 | 下载以 `windows-x64-setup.exe` 结尾的文件，按发布页说明核对校验值后运行，安装到当前用户。 |
+| Ubuntu 24.04 amd64 | 下载以 `_amd64.deb` 结尾的文件。以 0.12.1 为例，在下载目录运行 `sudo apt install ./plan_0.12.1_amd64.deb`。 |
+
+升级前请备份数据，在通知设置中关闭「关闭窗口后继续提醒」，保存并退出爽记，同时停止运行中的 `plan --mcp` 进程。升级后可重新开启后台提醒。
 
 ## 试试这样安排一天
 
